@@ -56,10 +56,22 @@ function authorized(req) {
 app.post('/api/premium/claim', async (req, res) => {
   if (!authorized(req)) return res.status(401).json({ error: "No autorizado." });
   try {
-    const pass = await premium.claim(req.body && req.body.session_id);
-    return pass ? res.json({ pass }) : res.status(404).json({ error: "NOT_PREMIUM" });
+    const found = await premium.claim(req.body && req.body.session_id);
+    return found ? res.json(found) : res.status(404).json({ error: "NOT_PREMIUM" });
   } catch (e) {
     console.error("Premium claim failed:", e.message);
+    return res.status(502).json({ error: "STRIPE_ERROR" });
+  }
+});
+
+// The site calls this after someone proves they own the email with a login code.
+app.post('/api/premium/email', async (req, res) => {
+  if (!authorized(req)) return res.status(401).json({ error: "No autorizado." });
+  try {
+    const pass = await premium.byEmail(req.body && req.body.email);
+    return pass ? res.json({ pass }) : res.status(404).json({ error: "NOT_PREMIUM" });
+  } catch (e) {
+    console.error("Premium email check failed:", e.message);
     return res.status(502).json({ error: "STRIPE_ERROR" });
   }
 });

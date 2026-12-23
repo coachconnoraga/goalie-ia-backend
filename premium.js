@@ -5,7 +5,9 @@
  * How it works:
  * - After paying, Stripe sends the buyer back to /ai-agent?premium={CHECKOUT_SESSION_ID}. claim() asks Stripe
  *   about that checkout and, if it bought the AI Coach subscription, returns a signed "Premium pass".
- * - On another device, restore() takes the email used at checkout and the last 4 digits of the card on file.
+ * - Anyone who logs in on the site with an emailed code: byEmail() finds the active plan for that address. The
+ *   site has already checked that the person owns the email, so this route must stay behind SECRET_TOKEN.
+ * - restore() (email plus card digits) is the older way and can go once the site's login is live.
  * - Each chat sends the pass. isPremium() checks the signature, then asks Stripe (cached 1 hour) that the
  *   subscription is still active, so a cancelled subscription stops working on its own.
  *
@@ -78,14 +80,17 @@ function tooManyTries(ip) {
   return a.n > 5;
 }
 
-/** Right after checkout. Returns a pass, or null. */
+/** Right after checkout, for 24 hours. Returns { pass, email }, or null. */
 async function claim(sessionId) {
   if (!cfg() || typeof sessionId !== 'string' || !/^cs_(live|test)_[A-Za-z0-9]{10,200}$/.test(sessionId)) return null;
   let session;
   try { session = await stripe(`/checkout/sessions/${sessionId}`); } catch (e) { if (e.status === 404) return null; throw e; }
   const customer = typeof session.customer === 'string' ? session.customer : session.customer?.id;
   if (session.status !== 'complete' || session.mode !== 'subscription' || !customer) return null;
-  return (await hasActivePremium(customer)) ? makePass(customer) : null;
+  // The link logs the buyer in, so an old one found in a browser history must not work.
+  if (!(Date.now() / 1000 - session.created < 24 * 3600)) return null;
+  const email = session.customer_details && session.customer_details.email;
+  return (await hasActivePremium(customer)) ? { pass: makePass(customer), email: email || '' } : null;
 }
 
 /** On another device: checkout email plus the card's last 4 digits. Returns a pass, or null. */
@@ -102,4 +107,14 @@ async function restore(email, last4) {
   return null;
 }
 
-module.exports = { isPremium, claim, restore, tooManyTries, readPass, configured: () => Boolean(cfg()), _cache: cache, _attempts: attempts };
+/** Logged in on the site: the pass for an email with an active plan, or null. */
+async function byEmail(email) {
+  if (!cfg() || typeof email !== 'string' || !/^[^\s@"\\]{1,64}@[^\s@"'\\]{1,190}$/.test(email.trim())) return null;
+  const found = (await stripe('/customers/search', { query: `email:'${email.trim().replace(/'/g, "\\'")}'`, limit: '20' })).data;
+  for (const c of found) {
+    if (String(c.email).toLowerCase() === email.trim().toLowerCase() && (await hasActivePremium(c.id))) return makePass(c.id);
+  }
+  return null;
+}
+
+module.exports = { isPremium, claim, byEmail, restore, tooManyTries, readPass, configured: () => Boolean(cfg()), _cache: cache, _attempts: attempts };
