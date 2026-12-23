@@ -4,6 +4,7 @@ const { OpenAI } = require('openai');
 const fs = require('fs');
 const path = require('path');
 const mongoose = require('mongoose');
+const premium = require('./premium');
 
 const app = express();
 
@@ -38,10 +39,43 @@ const trackerSchema = new mongoose.Schema({
   identifier: { type: String, required: true, unique: true }, // Guarda la IP o la Huella del Dispositivo
   count: { type: Number, default: 0 },
   lastUsed: { type: Date, default: Date.now }
-});
+}, { bufferTimeoutMS: 1500 }); // If the database is down, don't hold every reply for 10 seconds
 const Tracker = mongoose.model('Tracker', trackerSchema);
 
 const FREE_LIMIT = 7;
+
+// ==========================================
+// PREMIUM (Stripe): unlock after checkout, or on another device
+// ==========================================
+function authorized(req) {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : authHeader;
+  return token === process.env.SECRET_TOKEN;
+}
+
+app.post('/api/premium/claim', async (req, res) => {
+  if (!authorized(req)) return res.status(401).json({ error: "No autorizado." });
+  try {
+    const pass = await premium.claim(req.body && req.body.session_id);
+    return pass ? res.json({ pass }) : res.status(404).json({ error: "NOT_PREMIUM" });
+  } catch (e) {
+    console.error("Premium claim failed:", e.message);
+    return res.status(502).json({ error: "STRIPE_ERROR" });
+  }
+});
+
+app.post('/api/premium/restore', async (req, res) => {
+  if (!authorized(req)) return res.status(401).json({ error: "No autorizado." });
+  const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+  if (premium.tooManyTries(ip)) return res.status(429).json({ error: "TOO_MANY_TRIES" });
+  try {
+    const pass = await premium.restore(req.body && req.body.email, req.body && req.body.last4);
+    return pass ? res.json({ pass }) : res.status(404).json({ error: "NOT_PREMIUM" });
+  } catch (e) {
+    console.error("Premium restore failed:", e.message);
+    return res.status(502).json({ error: "STRIPE_ERROR" });
+  }
+});
 
 // ==========================================
 // 1. RUTA PRINCIPAL DE CHAT 
@@ -56,10 +90,12 @@ app.post('/api/chat', async (req, res) => {
 
   // --- LÓGICA DE BLOQUEO INVULNERABLE EN MONGODB ---
   const deviceId = req.headers['x-device-id'] || 'unknown';
-  const isPremiumClaim = req.headers['x-is-premium'] === 'true';
-  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+  // Premium comes from Stripe (premium.js), never from what the browser says about itself.
+  const isPremium = await premium.isPremium(req.headers['x-premium-pass']);
+  // The first address in x-forwarded-for is the visitor; Render adds its own after it.
+  const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
 
-  if (!isPremiumClaim) {
+  if (!isPremium) {
     try {
       // Buscar en la Base de Datos la computadora (deviceId) y la red WiFi (IP)
       let deviceRecord = await Tracker.findOne({ identifier: deviceId });
@@ -139,6 +175,7 @@ app.post('/api/transcribe', async (req, res) => {
     return res.status(401).json({ error: "No autorizado." });
   }
 
+  let filePath = null;
   try {
     const audioBase64 = req.body.audio;
     if (!audioBase64) return res.status(400).json({ error: 'No se recibió audio' });
@@ -146,7 +183,7 @@ app.post('/api/transcribe', async (req, res) => {
     const base64Data = audioBase64.split(',')[1]; 
     const buffer = Buffer.from(base64Data, 'base64');
     
-    const filePath = path.join(__dirname, `temp_audio_${Date.now()}.webm`);
+    filePath = path.join(__dirname, `temp_audio_${Date.now()}_${Math.random().toString(36).slice(2)}.webm`);
     fs.writeFileSync(filePath, buffer);
 
     const transcription = await openai.audio.transcriptions.create({
@@ -154,12 +191,14 @@ app.post('/api/transcribe', async (req, res) => {
       model: "whisper-1",
     });
 
-    fs.unlinkSync(filePath);
     res.json({ text: transcription.text });
 
   } catch (error) {
-    console.error("Error en la transcripción:", error);
-    res.status(500).json({ error: error.message || "Error procesando el audio." });
+    console.error("Error en la transcripción:", error.message);
+    res.status(500).json({ error: "Error procesando el audio." });
+  } finally {
+    // The recording is deleted even when transcription fails, so no voice is left on the server.
+    if (filePath) fs.unlink(filePath, () => {});
   }
 });
 
